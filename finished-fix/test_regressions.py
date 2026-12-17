@@ -6,301 +6,396 @@ from models import ServiceError
 from service import LoanService
 
 
-class CreateGetTests(unittest.TestCase):
+def make_active_loan(*, borrower_balance=0, lender_balance=100, principal=60):
+    service = LoanService({"borrower": borrower_balance, "lender": lender_balance})
+    loan = service.create("borrower", principal)
+    service.fund(loan["id"], "lender")
+    return service, loan["id"]
+
+
+def capture_state(service, users, loan_ids):
+    """Capture every externally relevant value used by failure-atomicity tests."""
+    return (
+        {user: service.balance(user) for user in users},
+        {loan_id: service.get(loan_id) for loan_id in loan_ids},
+        service._next_id,
+    )
+
+
+class ConstructorAndBalanceTests(unittest.TestCase):
+    def test_constructor_rejects_empty_or_non_string_user_ids(self):
+        for user in ("", 1, None):
+            with self.subTest(user=user):
+                with self.assertRaises(ValueError):
+                    LoanService({user: 0})
+
+    def test_constructor_rejects_negative_non_integer_and_boolean_balances(self):
+        for amount in (-1, 1.5, True, False, "10"):
+            with self.subTest(amount=amount):
+                with self.assertRaises(ValueError):
+                    LoanService({"user": amount})
+
+    def test_zero_initial_balance_is_valid(self):
+        service = LoanService({"borrower": 0})
+        self.assertEqual(service.balance("borrower"), 0)
+
+    def test_constructor_copies_input_balances(self):
+        initial = {"borrower": 10, "lender": 100}
+        service = LoanService(initial)
+        initial["borrower"] = 999
+        initial["new_user"] = 50
+        self.assertEqual(service.balance("borrower"), 10)
+        with self.assertRaises(ServiceError) as ctx:
+            service.balance("new_user")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "user_not_found"))
+
+    def test_unknown_balance_owner_raises_user_not_found(self):
+        service = LoanService({"borrower": 0})
+        with self.assertRaises(ServiceError) as ctx:
+            service.balance("missing")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "user_not_found"))
+
+
+class CreateAndGetTests(unittest.TestCase):
+    def test_create_returns_exact_pending_shape_without_moving_money(self):
+        service = LoanService({"borrower": 5, "lender": 100})
+        created = service.create("borrower", 60)
+        self.assertEqual(
+            created,
+            {
+                "id": 1,
+                "borrower": "borrower",
+                "lender": None,
+                "principal": 60,
+                "outstanding": 60,
+                "status": "pending",
+            },
+        )
+        self.assertEqual(service.balance("borrower"), 5)
+        self.assertEqual(service.balance("lender"), 100)
+
     def test_created_loan_is_retrieved_by_returned_id(self):
-        service = LoanService({"b": 0, "l": 100})
-        created = service.create("b", 60)
-        fetched = service.get(created["id"])
-        self.assertEqual(fetched, created)
+        service = LoanService({"borrower": 0, "lender": 100})
+        created = service.create("borrower", 60)
+        self.assertEqual(service.get(created["id"]), created)
 
-    def test_failed_create_keeps_id_and_does_not_save_loan(self):
-        service = LoanService({"b": 0, "l": 100})
-        first = service.create("b", 60)
-        saved_id = first["id"]
-        with patch.object(service, "balance", side_effect=ServiceError(500, "boom")):
-            with self.assertRaises(ServiceError):
-                service.create("b", 40)
-        next_loan = service.create("b", 30)
-        self.assertEqual(next_loan["id"], saved_id + 1)
-        self.assertEqual(service.get(next_loan["id"])["principal"], 30)
-
-
-class ConstructorTests(unittest.TestCase):
-    def test_empty_string_user_id_raises(self):
-        with self.assertRaises(Exception):
-            LoanService({"": 0, "l": 100})
-
-    def test_negative_balance_raises(self):
-        with self.assertRaises(Exception):
-            LoanService({"b": -1, "l": 100})
-
-
-class CreateValidationTests(unittest.TestCase):
-    def test_create_with_missing_borrower_raises_user_not_found(self):
-        service = LoanService({"b": 0, "l": 100})
-        with self.assertRaises(ServiceError) as ctx:
-            service.create("missing", 60)
-        self.assertEqual(ctx.exception.code, "user_not_found")
-
-    def test_create_with_zero_amount_raises(self):
-        service = LoanService({"b": 0, "l": 100})
-        with self.assertRaises(ServiceError) as ctx:
-            service.create("b", 0)
-        self.assertEqual(ctx.exception.code, "invalid_amount")
-
-    def test_create_with_boolean_or_non_integer_amount_raises(self):
-        service = LoanService({"b": 0, "l": 100})
-        for amount in (True, False, 1.5):
-            with self.subTest(amount=amount):
-                with self.assertRaises(ServiceError) as ctx:
-                    service.create("b", amount)
-                self.assertEqual(ctx.exception.code, "invalid_amount")
-
-
-class RepayValidationTests(unittest.TestCase):
-    def test_repay_with_zero_amount_raises(self):
-        service = LoanService({"b": 0, "l": 100})
-        loan = service.create("b", 60)
-        with self.assertRaises(ServiceError) as ctx:
-            service.repay(loan["id"], "b", 0)
-        self.assertEqual(ctx.exception.code, "invalid_amount")
-
-    def test_repay_with_boolean_or_non_integer_amount_raises(self):
-        service = LoanService({"b": 0, "l": 100})
-        loan = service.create("b", 60)
-        for amount in (True, False, 1.5):
-            with self.subTest(amount=amount):
-                with self.assertRaises(ServiceError) as ctx:
-                    service.repay(loan["id"], "b", amount)
-                self.assertEqual(ctx.exception.code, "invalid_amount")
-
-
-class FundStateTests(unittest.TestCase):
-    def test_fund_non_pending_loan_raises_invalid_state(self):
-        service = LoanService({"b": 0, "l": 100, "l2": 100})
-        loan = service.create("b", 60)
-        service.fund(loan["id"], "l")
-        with self.assertRaises(ServiceError) as ctx:
-            service.fund(loan["id"], "l2")
-        self.assertEqual(ctx.exception.code, "invalid_state")
-
-
-class FundTests(unittest.TestCase):
-    def test_fund_missing_loan_or_lender_raises(self):
-        service = LoanService({"b": 0, "l": 100})
-        loan = service.create("b", 60)
-        with self.assertRaises(ServiceError) as ctx:
-            service.fund(999, "l")
-        self.assertEqual(ctx.exception.code, "loan_not_found")
-        with self.assertRaises(ServiceError) as ctx:
-            service.fund(loan["id"], "nobody")
-        self.assertEqual(ctx.exception.code, "user_not_found")
-
-    def test_fund_by_borrower_raises_invalid_state(self):
-        service = LoanService({"b": 100, "l": 100})
-        loan = service.create("b", 60)
-        with self.assertRaises(ServiceError) as ctx:
-            service.fund(loan["id"], "b")
-        self.assertEqual(ctx.exception.code, "invalid_state")
-
-    def test_fund_with_exact_balance_succeeds(self):
-        service = LoanService({"b": 0, "l": 60})
-        loan = service.create("b", 60)
-        funded = service.fund(loan["id"], "l")
-        self.assertEqual(funded["status"], "active")
-        self.assertEqual(service.balance("l"), 0)
-        self.assertEqual(service.balance("b"), 60)
-
-    def test_successful_fund_updates_balances_and_loan_fields(self):
-        service = LoanService({"b": 0, "l": 100})
-        loan = service.create("b", 60)
-        funded = service.fund(loan["id"], "l")
-        self.assertEqual(funded["lender"], "l")
-        self.assertEqual(funded["status"], "active")
-        self.assertEqual(funded["outstanding"], 60)
-        self.assertEqual(service.get(loan["id"]), funded)
-        self.assertEqual(service.balance("l"), 40)
-        self.assertEqual(service.balance("b"), 60)
-
-
-class FundHappyPathTests(unittest.TestCase):
-    def test_create_then_fund_moves_principal_and_sets_loan_fields(self):
-        service = LoanService({"b": 0, "l": 100})
-        loan = service.create("b", 60)
-        funded = service.fund(loan["id"], "l")
-        self.assertEqual(service.balance("l"), 40)
-        self.assertEqual(service.balance("b"), 60)
-        self.assertEqual(funded["lender"], "l")
-        self.assertEqual(funded["status"], "active")
-        self.assertEqual(funded["outstanding"], 60)
-
-
-class RepayRuleTests(unittest.TestCase):
-    def test_repay_by_non_borrower_raises_forbidden(self):
-        service = LoanService({"b": 0, "l": 100})
-        loan = service.create("b", 60)
-        service.fund(loan["id"], "l")
-        with self.assertRaises(ServiceError) as ctx:
-            service.repay(loan["id"], "l", 10)
-        self.assertEqual(ctx.exception.code, "forbidden")
-
-    def test_repay_non_active_loan_or_above_outstanding_raises_invalid_state(self):
-        service = LoanService({"b": 0, "l": 100})
-        loan = service.create("b", 60)
-        with self.assertRaises(ServiceError) as ctx:
-            service.repay(loan["id"], "b", 10)
-        self.assertEqual(ctx.exception.code, "invalid_state")
-
-        service.fund(loan["id"], "l")
-        with self.assertRaises(ServiceError) as ctx:
-            service.repay(loan["id"], "b", 61)
-        self.assertEqual(ctx.exception.code, "invalid_state")
-
-    def test_repay_with_balance_below_payment_raises_insufficient_balance(self):
-        service = LoanService({"b": 0, "c": 0, "l": 60})
-        loan = service.create("b", 60)
-        service.fund(loan["id"], "l")
-        other = service.create("c", 50)
-        service.fund(other["id"], "b")
-        with self.assertRaises(ServiceError) as ctx:
-            service.repay(loan["id"], "b", 30)
-        self.assertEqual(ctx.exception.code, "insufficient_balance")
-
-
-class RepayHappyPathTests(unittest.TestCase):
-    def test_partial_repay_moves_money_and_keeps_loan_active(self):
-        service = LoanService({"b": 20, "l": 100})
-        loan = service.create("b", 20)
-        service.fund(loan["id"], "l")
-        self.assertEqual(service.balance("b"), 40)
-
-        repaid = service.repay(loan["id"], "b", 10)
-
-        self.assertEqual(service.balance("l"), 90)
-        self.assertEqual(service.balance("b"), 30)
-        self.assertEqual(repaid["outstanding"], 10)
-        self.assertEqual(repaid["status"], "active")
-
-
-def _active_loan():
-    service = LoanService({"b": 0, "c": 0, "l": 100})
-    loan = service.create("b", 60)
-    service.fund(loan["id"], "l")
-    return service, loan["id"]
-
-
-def _pending_loan():
-    service = LoanService({"b": 0, "l": 100})
-    loan = service.create("b", 60)
-    return service, loan["id"]
-
-
-def _low_balance_loan():
-    service, loan_id = _active_loan()
-    other = service.create("c", 50)
-    service.fund(other["id"], "b")
-    return service, loan_id
-
-
-class RepayFailureTests(unittest.TestCase):
-    def test_failed_repay_leaves_loan_unchanged(self):
-        cases = [
-            ("invalid amount", _active_loan, lambda s, i: s.repay(i, "b", 0)),
-            ("not borrower", _active_loan, lambda s, i: s.repay(i, "l", 10)),
-            ("not active", _pending_loan, lambda s, i: s.repay(i, "b", 10)),
-            ("above outstanding", _active_loan, lambda s, i: s.repay(i, "b", 61)),
-            ("balance too low", _low_balance_loan, lambda s, i: s.repay(i, "b", 30)),
-        ]
-        for name, setup, call in cases:
-            with self.subTest(name):
-                service, loan_id = setup()
-                snapshot = service.get(loan_id)
-                try:
-                    call(service, loan_id)
-                except ServiceError:
-                    pass
-                else:
-                    self.fail("repay did not raise")
-                self.assertEqual(service.get(loan_id), snapshot)
-
-
-class SnapshotTests(unittest.TestCase):
-    def test_modifying_returned_loan_does_not_change_stored_loan(self):
-        service = LoanService({"b": 0, "l": 100})
-        created = service.create("b", 60)
-        created["outstanding"] = 999
+    def test_create_and_get_results_are_detached_snapshots(self):
+        service = LoanService({"borrower": 0})
+        created = service.create("borrower", 10)
+        created["principal"] = 999
         created["status"] = "repaid"
 
-        stored = service.get(created["id"])
-        self.assertEqual(stored["outstanding"], 60)
-        self.assertEqual(stored["status"], "pending")
+        fetched = service.get(1)
+        self.assertEqual((fetched["principal"], fetched["status"]), (10, "pending"))
+        fetched["outstanding"] = 0
+        self.assertEqual(service.get(1)["outstanding"], 10)
 
-        stored["outstanding"] = 1
-        stored["status"] = "active"
+    def test_ids_increase_only_after_successful_creation(self):
+        service = LoanService({"borrower": 0})
+        first = service.create("borrower", 10)
+        for amount in (0, -1, True, 1.5):
+            with self.subTest(amount=amount):
+                with self.assertRaises(ServiceError):
+                    service.create("borrower", amount)
+        with self.assertRaises(ServiceError) as ctx:
+            service.create("missing", 10)
+        self.assertEqual(ctx.exception.code, "user_not_found")
+        second = service.create("borrower", 20)
+        self.assertEqual((first["id"], second["id"]), (1, 2))
+        with self.assertRaises(ServiceError) as ctx:
+            service.get(3)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "loan_not_found"))
 
-        again = service.get(created["id"])
-        self.assertEqual(again["outstanding"], 60)
-        self.assertEqual(again["status"], "pending")
+    def test_create_validates_amount_before_borrower_lookup(self):
+        service = LoanService({"borrower": 0})
+        with self.assertRaises(ServiceError) as ctx:
+            service.create("missing", True)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_amount"))
+
+    def test_failed_create_does_not_consume_id_or_save_a_loan(self):
+        service = LoanService({"borrower": 0})
+        first = service.create("borrower", 10)
+        with patch.object(service, "balance", side_effect=ServiceError(500, "probe")):
+            with self.assertRaises(ServiceError):
+                service.create("borrower", 20)
+        second = service.create("borrower", 30)
+        self.assertEqual(second["id"], first["id"] + 1)
+        self.assertEqual(service.get(second["id"])["principal"], 30)
 
 
-class ConcurrentFundTests(unittest.TestCase):
-    def test_three_threads_funding_same_loan_only_one_succeeds(self):
-        service = LoanService({"b": 0, "l1": 100, "l2": 100, "l3": 100})
-        loan = service.create("b", 60)
+class FundingTests(unittest.TestCase):
+    def test_fund_checks_loan_and_lender_existence_before_state(self):
+        service = LoanService({"borrower": 0, "lender": 100})
+        loan = service.create("borrower", 60)
+        service.fund(loan["id"], "lender")
+
+        with self.assertRaises(ServiceError) as ctx:
+            service.fund(999, "missing")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "loan_not_found"))
+
+        with self.assertRaises(ServiceError) as ctx:
+            service.fund(loan["id"], "missing")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "user_not_found"))
+
+    def test_fund_rejects_non_pending_loan_before_balance_check(self):
+        service = LoanService({"borrower": 0, "lender": 100, "second_lender": 0})
+        loan = service.create("borrower", 60)
+        service.fund(loan["id"], "lender")
+        with self.assertRaises(ServiceError) as ctx:
+            service.fund(loan["id"], "second_lender")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "invalid_state"))
+
+    def test_borrower_cannot_fund_own_loan(self):
+        service = LoanService({"borrower": 100, "lender": 100})
+        loan = service.create("borrower", 60)
+        with self.assertRaises(ServiceError) as ctx:
+            service.fund(loan["id"], "borrower")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "invalid_state"))
+
+    def test_funding_with_exact_balance_succeeds(self):
+        service = LoanService({"borrower": 0, "lender": 60})
+        loan = service.create("borrower", 60)
+        funded = service.fund(loan["id"], "lender")
+        self.assertEqual(service.balance("lender"), 0)
+        self.assertEqual(service.balance("borrower"), 60)
+        self.assertEqual(funded["status"], "active")
+
+    def test_funding_with_more_than_enough_balance_succeeds(self):
+        service = LoanService({"borrower": 0, "lender": 100})
+        loan = service.create("borrower", 60)
+        service.fund(loan["id"], "lender")
+        self.assertEqual((service.balance("lender"), service.balance("borrower")), (40, 60))
+
+    def test_insufficient_funding_is_failure_atomic(self):
+        service = LoanService({"borrower": 0, "lender": 59})
+        loan = service.create("borrower", 60)
+        before = capture_state(service, ("borrower", "lender"), (loan["id"],))
+        with self.assertRaises(ServiceError) as ctx:
+            service.fund(loan["id"], "lender")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "insufficient_balance"))
+        self.assertEqual(capture_state(service, ("borrower", "lender"), (loan["id"],)), before)
+
+    def test_rejected_funding_paths_preserve_all_state(self):
+        scenarios = (
+            ("self funding", {"borrower": 100, "lender": 100}, "borrower"),
+            ("insufficient funds", {"borrower": 0, "lender": 59}, "lender"),
+        )
+        for name, balances, lender in scenarios:
+            with self.subTest(name=name):
+                service = LoanService(balances)
+                loan = service.create("borrower", 60)
+                before = capture_state(service, balances, (loan["id"],))
+                with self.assertRaises(ServiceError):
+                    service.fund(loan["id"], lender)
+                self.assertEqual(capture_state(service, balances, (loan["id"],)), before)
+
+        service = LoanService({"borrower": 0, "lender": 100, "other": 100})
+        loan = service.create("borrower", 60)
+        service.fund(loan["id"], "lender")
+        before = capture_state(service, ("borrower", "lender", "other"), (loan["id"],))
+        with self.assertRaises(ServiceError):
+            service.fund(loan["id"], "other")
+        self.assertEqual(
+            capture_state(service, ("borrower", "lender", "other"), (loan["id"],)),
+            before,
+        )
+
+    def test_successful_funding_transfers_principal_and_updates_loan(self):
+        service = LoanService({"borrower": 0, "lender": 100})
+        loan = service.create("borrower", 60)
+        funded = service.fund(loan["id"], "lender")
+        self.assertEqual(funded, service.get(loan["id"]))
+        self.assertEqual(
+            (funded["lender"], funded["principal"], funded["outstanding"], funded["status"]),
+            ("lender", 60, 60, "active"),
+        )
+        self.assertEqual((service.balance("lender"), service.balance("borrower")), (40, 60))
+
+    def test_funding_result_is_a_detached_snapshot(self):
+        service = LoanService({"borrower": 0, "lender": 100})
+        loan = service.create("borrower", 60)
+        funded = service.fund(loan["id"], "lender")
+        funded["status"] = "repaid"
+        funded["outstanding"] = 0
+        self.assertEqual(service.get(loan["id"])["status"], "active")
+        self.assertEqual(service.get(loan["id"])["outstanding"], 60)
+
+
+class RepaymentTests(unittest.TestCase):
+    def test_repay_validates_amount_before_loan_lookup(self):
+        service = LoanService({"borrower": 0})
+        with self.assertRaises(ServiceError) as ctx:
+            service.repay(999, "borrower", True)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_amount"))
+
+    def test_repay_rejects_invalid_amounts(self):
+        service, loan_id = make_active_loan()
+        for amount in (0, -1, True, False, 1.5, "10"):
+            with self.subTest(amount=amount):
+                with self.assertRaises(ServiceError) as ctx:
+                    service.repay(loan_id, "borrower", amount)
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_amount"))
+
+    def test_repay_missing_loan_raises_loan_not_found(self):
+        service = LoanService({"borrower": 0})
+        with self.assertRaises(ServiceError) as ctx:
+            service.repay(999, "borrower", 10)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "loan_not_found"))
+
+    def test_only_borrower_can_repay(self):
+        service, loan_id = make_active_loan()
+        with self.assertRaises(ServiceError) as ctx:
+            service.repay(loan_id, "lender", 10)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "forbidden"))
+
+    def test_repayment_requires_active_loan_and_cannot_overpay(self):
+        service = LoanService({"borrower": 0, "lender": 100})
+        pending = service.create("borrower", 60)
+        with self.assertRaises(ServiceError) as ctx:
+            service.repay(pending["id"], "borrower", 10)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "invalid_state"))
+
+        service.fund(pending["id"], "lender")
+        with self.assertRaises(ServiceError) as ctx:
+            service.repay(pending["id"], "borrower", 61)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "invalid_state"))
+
+    def test_insufficient_borrower_balance_is_failure_atomic(self):
+        service = LoanService({"borrower": 0, "other_borrower": 0, "lender": 100})
+        loan = service.create("borrower", 60)
+        service.fund(loan["id"], "lender")
+        other = service.create("other_borrower", 50)
+        service.fund(other["id"], "borrower")
+        users = ("borrower", "other_borrower", "lender")
+        before = capture_state(service, users, (loan["id"], other["id"]))
+
+        with self.assertRaises(ServiceError) as ctx:
+            service.repay(loan["id"], "borrower", 30)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "insufficient_balance"))
+        self.assertEqual(capture_state(service, users, (loan["id"], other["id"])), before)
+
+    def test_partial_repayment_transfers_money_and_keeps_loan_active(self):
+        service, loan_id = make_active_loan(borrower_balance=20, principal=20)
+        repaid = service.repay(loan_id, "borrower", 10)
+        self.assertEqual(repaid["outstanding"], 10)
+        self.assertEqual(repaid["status"], "active")
+        self.assertEqual((service.balance("borrower"), service.balance("lender")), (30, 90))
+
+    def test_full_repayment_closes_loan_and_restores_lender_funds(self):
+        service, loan_id = make_active_loan()
+        repaid = service.repay(loan_id, "borrower", 60)
+        self.assertEqual((repaid["outstanding"], repaid["status"]), (0, "repaid"))
+        self.assertEqual((service.balance("borrower"), service.balance("lender")), (0, 100))
+
+    def test_repayment_result_is_a_detached_snapshot(self):
+        service, loan_id = make_active_loan()
+        repaid = service.repay(loan_id, "borrower", 10)
+        repaid["outstanding"] = 999
+        repaid["status"] = "repaid"
+        stored = service.get(loan_id)
+        self.assertEqual((stored["outstanding"], stored["status"]), (50, "active"))
+
+    def test_failed_repayments_preserve_all_state_and_id_allocation(self):
+        cases = (
+            ("invalid amount", lambda s, i: s.repay(i, "borrower", 0)),
+            ("wrong borrower", lambda s, i: s.repay(i, "lender", 10)),
+            ("overpayment", lambda s, i: s.repay(i, "borrower", 61)),
+        )
+        for name, operation in cases:
+            with self.subTest(name=name):
+                service, loan_id = make_active_loan()
+                before = capture_state(service, ("borrower", "lender"), (loan_id,))
+                with self.assertRaises(ServiceError):
+                    operation(service, loan_id)
+                self.assertEqual(
+                    capture_state(service, ("borrower", "lender"), (loan_id,)),
+                    before,
+                )
+                next_loan = service.create("borrower", 5)
+                self.assertEqual(next_loan["id"], loan_id + 1)
+
+
+class IsolationAndConcurrencyTests(unittest.TestCase):
+    def test_service_instances_have_independent_state(self):
+        first = LoanService({"borrower": 0, "lender": 100})
+        second = LoanService({"borrower": 0, "lender": 100})
+        loan = first.create("borrower", 60)
+        first.fund(loan["id"], "lender")
+        self.assertEqual(first.balance("borrower"), 60)
+        self.assertEqual(second.balance("borrower"), 0)
+        with self.assertRaises(ServiceError):
+            second.get(loan["id"])
+
+    def test_concurrent_funding_allows_exactly_one_success(self):
+        service = LoanService({"borrower": 0, "lender_a": 100, "lender_b": 100, "lender_c": 100})
+        loan = service.create("borrower", 60)
         barrier = threading.Barrier(3)
-        results = []
-        results_lock = threading.Lock()
+        outcomes = []
+        outcomes_lock = threading.Lock()
 
         def attempt(lender):
             barrier.wait()
             try:
                 service.fund(loan["id"], lender)
-                outcome = ("ok", None)
+                outcome = ("success", None)
             except ServiceError as exc:
                 outcome = ("error", (exc.status, exc.code))
-            with results_lock:
-                results.append(outcome)
+            with outcomes_lock:
+                outcomes.append(outcome)
 
-        threads = [threading.Thread(target=attempt, args=(name,))
-                   for name in ("l1", "l2", "l3")]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=5)
+        threads = [
+            threading.Thread(target=attempt, args=(lender,))
+            for lender in ("lender_a", "lender_b", "lender_c")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive(), "funding worker did not finish")
 
-        self.assertEqual(len(results), 3)
-        successes = [r for r in results if r[0] == "ok"]
-        failures = [r[1] for r in results if r[0] == "error"]
-        self.assertEqual(len(successes), 1)
-        self.assertEqual(failures, [(409, "invalid_state")] * 2)
+        self.assertEqual(len(outcomes), 3)
+        self.assertEqual(sum(result[0] == "success" for result in outcomes), 1)
+        self.assertEqual(
+            [result[1] for result in outcomes if result[0] == "error"],
+            [(409, "invalid_state"), (409, "invalid_state")],
+        )
+        balances = [service.balance(user) for user in ("borrower", "lender_a", "lender_b", "lender_c")]
+        self.assertEqual(sum(balances), 300)
+        self.assertTrue(all(balance >= 0 for balance in balances))
 
-
-class ConcurrentTransferTests(unittest.TestCase):
-    def test_three_threads_transferring_keep_total_and_non_negative_balances(self):
-        users = {"b1": 0, "b2": 0, "b3": 0, "l": 100}
-        service = LoanService(users)
-        loans = [service.create(b, 40) for b in ("b1", "b2", "b3")]
-        total_before = sum(service.balance(u) for u in users)
+    def test_concurrent_partial_repayments_cannot_overpay_or_lose_money(self):
+        service, loan_id = make_active_loan()
         barrier = threading.Barrier(3)
+        outcomes = []
+        outcomes_lock = threading.Lock()
 
-        def attempt(loan_id):
+        def attempt():
             barrier.wait()
             try:
-                service.fund(loan_id, "l")
-            except ServiceError:
-                pass
+                service.repay(loan_id, "borrower", 30)
+                outcome = ("success", None)
+            except ServiceError as exc:
+                outcome = ("error", (exc.status, exc.code))
+            with outcomes_lock:
+                outcomes.append(outcome)
 
-        threads = [threading.Thread(target=attempt, args=(loan["id"],))
-                   for loan in loans]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=5)
+        threads = [threading.Thread(target=attempt) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive(), "repayment worker did not finish")
 
-        balances = [service.balance(u) for u in users]
-        self.assertEqual(sum(balances), total_before)
-        for balance in balances:
-            self.assertGreaterEqual(balance, 0)
+        self.assertEqual(len(outcomes), 3)
+        self.assertEqual(sum(result[0] == "success" for result in outcomes), 2)
+        self.assertEqual(
+            [result[1] for result in outcomes if result[0] == "error"],
+            [(409, "invalid_state")],
+        )
+        loan = service.get(loan_id)
+        self.assertEqual((loan["outstanding"], loan["status"]), (0, "repaid"))
+        self.assertEqual((service.balance("borrower"), service.balance("lender")), (0, 100))
+        self.assertEqual(service.balance("borrower") + service.balance("lender"), 100)
 
 
 if __name__ == "__main__":

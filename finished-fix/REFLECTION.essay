@@ -7,7 +7,7 @@
       "prompt": {
         "en": "Explain the invariant that prevents double funding and how you tested it."
       },
-      "answer": "the invariant for funding is that when concurrent threads trying to fund the same loan, only the first one succeeds. I wrote a test for this scenario. when three threads racing to fund the same loan, only the first one succeeded, and the later two raises 409, invalid state exception. "
+      "answer": "The invariant is that a loan can transition from pending to active only once. In this in-memory implementation, fund holds the instance's RLock across the complete read-check-write sequence: it reads the loan, verifies that it is pending and that the lender is not the borrower, checks available funds, transfers the principal, and records the active state. A competing call cannot inspect or change that loan until the first call releases the lock, so it then observes active and fails with (409, invalid_state). The same critical section protects both balance writes and the loan update. I tested three simultaneous funders and asserted exactly one success, two invalid_state failures, nonnegative balances, and conservation of the total balance. I also tested three simultaneous partial repayments of 30 against an outstanding balance of 60: exactly two succeed, the third is rejected, the loan closes at zero, and the total balance is unchanged."
     },
     {
       "id": "q2",
@@ -15,7 +15,7 @@
       "prompt": {
         "en": "How would you move balances and loans into a transactional database shared by several service instances?"
       },
-      "answer": "I would move balances into a acid compliant db such as postgresdb, I would wrap operations that mutates state in a transaction, they should either all succeed or all failed, in no case should they partially update the state. There are several ways to achieve this, we could also use conditional update or row lock. "
+      "answer": "I would store accounts, loans, and an operation or idempotency record in PostgreSQL. Each fund or repay request would run in one database transaction: first lock the relevant loan row and both account rows with SELECT ... FOR UPDATE, using a stable account-ID ordering to reduce deadlocks. Then I would re-read and validate the loan state, ownership, outstanding amount, and account balance inside that transaction. I would update both account balances and the loan row before committing. Any validation or write failure would roll the transaction back, so a debit could never commit without its matching credit and loan-state update. A conditional UPDATE with a balance >= amount predicate can provide an additional database-level guard. The database locks or conditional writes coordinate separate application instances; this process-local RLock cannot, because each process owns a different lock. If publishing events, I would write an outbox row in the same transaction and publish it asynchronously after commit, avoiding a database-commit/message-publish gap."
     },
     {
       "id": "q3",
@@ -23,7 +23,7 @@
       "prompt": {
         "en": "How would repayment idempotency differ from forbidding overpayment?"
       },
-      "answer": "repayment idempotency is for the case when we performed the same repay operation several times, the result is the same, this can be achieved with idempotency key, for later actions that have the same itempotency key, we simply return the current state"
+      "answer": "Overpayment prevention protects the loan invariant: a repayment cannot exceed the current outstanding principal. It does not make a request idempotent. For example, if a borrower submits a partial repayment of 20 and the server commits it but the response is lost, retrying the same request could debit another 20 while the loan still has enough outstanding balance. I would require an idempotency key for each logical repayment and scope it to the authenticated borrower and operation. In the same database transaction as the balance and loan updates, I would insert a record containing that key, the borrower, the loan ID, a canonical request-payload hash, and the stored result. A retry with the same key and same payload returns the original result without applying another transfer. Reusing the key with a different loan or amount returns a conflict; it must never silently replay a different operation. A unique constraint on the scoped key makes concurrent retries safe across service instances. The idempotency record and money movement must commit or roll back together."
     }
   ]
 }
