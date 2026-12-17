@@ -79,6 +79,17 @@ class CreateAndGetTests(unittest.TestCase):
         created = service.create("borrower", 60)
         self.assertEqual(service.get(created["id"]), created)
 
+    def test_create_and_get_results_are_detached_snapshots(self):
+        service = LoanService({"borrower": 0})
+        created = service.create("borrower", 10)
+        created["principal"] = 999
+        created["status"] = "repaid"
+
+        fetched = service.get(1)
+        self.assertEqual((fetched["principal"], fetched["status"]), (10, "pending"))
+        fetched["outstanding"] = 0
+        self.assertEqual(service.get(1)["outstanding"], 10)
+
     def test_ids_increase_only_after_successful_creation(self):
         service = LoanService({"borrower": 0})
         first = service.create("borrower", 10)
@@ -163,6 +174,31 @@ class FundingTests(unittest.TestCase):
             service.fund(loan["id"], "lender")
         self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "insufficient_balance"))
         self.assertEqual(capture_state(service, ("borrower", "lender"), (loan["id"],)), before)
+
+    def test_rejected_funding_paths_preserve_all_state(self):
+        scenarios = (
+            ("self funding", {"borrower": 100, "lender": 100}, "borrower"),
+            ("insufficient funds", {"borrower": 0, "lender": 59}, "lender"),
+        )
+        for name, balances, lender in scenarios:
+            with self.subTest(name=name):
+                service = LoanService(balances)
+                loan = service.create("borrower", 60)
+                before = capture_state(service, balances, (loan["id"],))
+                with self.assertRaises(ServiceError):
+                    service.fund(loan["id"], lender)
+                self.assertEqual(capture_state(service, balances, (loan["id"],)), before)
+
+        service = LoanService({"borrower": 0, "lender": 100, "other": 100})
+        loan = service.create("borrower", 60)
+        service.fund(loan["id"], "lender")
+        before = capture_state(service, ("borrower", "lender", "other"), (loan["id"],))
+        with self.assertRaises(ServiceError):
+            service.fund(loan["id"], "other")
+        self.assertEqual(
+            capture_state(service, ("borrower", "lender", "other"), (loan["id"],)),
+            before,
+        )
 
     def test_successful_funding_transfers_principal_and_updates_loan(self):
         service = LoanService({"borrower": 0, "lender": 100})
