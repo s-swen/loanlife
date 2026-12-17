@@ -1,0 +1,11 @@
+
+ 
+Q1
+
+Explain the invariant that prevents double funding and how you tested it.
+Q2
+
+How would you move balances and loans into a transactional database shared by several service instances?
+Q3
+
+How would repayment idempotency differ from forbidding overpayment?

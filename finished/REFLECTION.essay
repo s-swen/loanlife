@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "questions": [
+    {
+      "id": "q1",
+      "title": "Q1",
+      "prompt": {
+        "en": "Explain the invariant that prevents double funding and how you tested it."
+      },
+      "answer": "the invariant for funding is that when concurrent threads trying to fund the same loan, only the first one succeeds. I wrote a test for this scenario. when three threads racing to fund the same loan, only the first one succeeded, and the later two raises 409, invalid state exception. "
+    },
+    {
+      "id": "q2",
+      "title": "Q2",
+      "prompt": {
+        "en": "How would you move balances and loans into a transactional database shared by several service instances?"
+      },
+      "answer": "I would move balances into a acid compliant db such as postgresdb, I would wrap operations that mutates state in a transaction, they should either all succeed or all failed, in no case should they partially update the state. There are several ways to achieve this, we could also use conditional update or row lock. "
+    },
+    {
+      "id": "q3",
+      "title": "Q3",
+      "prompt": {
+        "en": "How would repayment idempotency differ from forbidding overpayment?"
+      },
+      "answer": "repayment idempotency is for the case when we performed the same repay operation several times, the result is the same, this can be achieved with idempotency key, for later actions that have the same itempotency key, we simply return the current state"
+    }
+  ]
+}
